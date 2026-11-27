@@ -37,7 +37,9 @@ each SLO threshold without interpolation ambiguity.
 ## 3. Add prefill/decode scheduling policy
 
 Extend continuous batching so a prefill consumes configurable work units and can be
-chunked. Compare prefill-first, decode-first, and bounded-chunk policies.
+chunked. Compare prefill-first, decode-first, and bounded-chunk policies. Lesson 13
+already has one fixed decode-first chunk policy in `disaggregation.py`; this exercise
+makes the policy a choice inside `batching.py`.
 
 Acceptance criteria:
 
@@ -188,6 +190,31 @@ Acceptance criteria:
 
 Stretch: compare on-demand and committed pricing while representing commitment risk and
 unused reserved capacity explicitly.
+
+## 13. Size the prefill and decode pools
+
+Lesson 13 splits two GPUs 1:1, and the short-prompt workload starves the decode pool.
+Add a planner that searches prefill-to-decode ratios for a fixed GPU count and picks
+the cheapest layout that meets a declared TTFT and ITL objective. Include colocated
+and chunked layouts as candidates, not as baselines it may skip.
+
+Acceptance criteria:
+
+- Every candidate runs through `simulate_serving` on the same workload and the same
+  GPU count. No layout is chosen from a label or a rule of thumb.
+- On four GPUs, the report lists which prefill-to-decode ratios meet the strict tier
+  for the short-prompt workload, and the test names them from the simulated timeline.
+- When a colocated or chunked layout also meets the objective, the planner prefers it
+  and records "no KV transfer needed" as the reason.
+- For the long-prompt workload under the strict tier, lowering the link bandwidth
+  flips the choice away from disaggregation, possibly to "no layout passes", which the
+  planner reports rather than hides. The test shows disaggregated TTFT p95 on both
+  sides of the objective by a visible margin.
+- Reported KV bytes equal requests × prompt tokens × `kv_bytes_per_token(model)`.
+
+Stretch: let chunked prefill also run on the prefill pool, so a long prompt no longer
+blocks short prompts queued behind it on the same prefill worker. Show one workload
+where that matters and one where it doesn't.
 
 ## Capstone extension: make evidence fresh and attributable
 

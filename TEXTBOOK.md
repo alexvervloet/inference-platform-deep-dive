@@ -307,7 +307,97 @@ but utilization, idle redundancy, input work, transfer, storage, control-plane n
 and discounts belong in total cost. Prices are volatile inputs; store quote source and
 date rather than teaching a timeless dollar constant.
 
-## 22.14 The capstone evidence contract
+## 22.14 Prefill/decode disaggregation moves the stall, it doesn't delete it
+
+Section 22.1 named the two phases. Prefill is compute-bound and sets TTFT. Decode is
+memory-bandwidth-bound and sets inter-token latency (ITL). When one worker runs both,
+a long prefill lands inside a decode iteration, and every live stream on that worker
+waits for it. There are two standard responses.
+
+**Chunked prefill** keeps both phases on one worker but caps the prompt tokens per
+iteration. The worst decode stall becomes one chunk plus one decode step. The long
+prompt now needs several iterations, so its own TTFT grows. vLLM enables chunked
+prefill by default where it can, schedules pending decodes before prefills, and
+documents the knob directly: a smaller `max_num_batched_tokens` gives better ITL,
+and a larger one gives better TTFT
+([vLLM optimization guide](https://docs.vllm.ai/en/latest/configuration/optimization/)).
+
+**Disaggregation** runs prefill and decode on separate worker pools. A prefill worker
+builds the prompt's KV cache, and the system copies that cache to a decode worker,
+which streams the rest of the response. Decode iterations no longer contain prompt
+work, so ITL stays flat. The price comes in three parts.
+
+1. **The KV copy.** It is the same per-token formula as section 22.2, times prompt
+   tokens:
+
+   ```text
+   KV bytes moved = 2 × layers × KV heads × head dim × element bytes × prompt tokens
+   ```
+
+   For the lesson 1 model, that is 128 KiB per token, so one 4,096-token prompt
+   ships 512 MiB. The copy time adds to TTFT, and the link needs to carry it for
+   every request.
+2. **Split capacity.** With a fixed GPU count, the decode pool is smaller than a
+   colocated fleet. The prefill GPUs' memory holds no decode streams. If the
+   workload mix shifts toward short prompts and many streams, the decode pool
+   saturates while the prefill pool idles.
+3. **More moving parts.** Two pools to size and scale, a transfer layer to
+   configure, a router that knows about both, and more failure modes.
+
+Lesson 13 runs all three modes on the same two simulated GPUs. The decode worker
+reserves a lane before a copy starts, the same reserve-before-work rule as lesson 8.
+The simulated results:
+
+| Workload | Best choice under the strict tier | What went wrong for the others |
+|---|---|---|
+| Long prompts, fast link | disaggregated | colocated stalls ITL p99 to 422.6 ms; chunked holds ITL p99 at 64.7 ms but adds about 90 ms of TTFT |
+| Long prompts, slow link | none; chunked passes the standard tier | the 512 MiB copy adds about 430 ms per request, so disaggregated TTFT p95 reaches 854.6 ms |
+| Short prompts, many streams | colocated or chunked | one decode GPU has half the lanes, so disaggregated TTFT p95 reaches 1,459.9 ms and throughput drops by a third |
+
+Two honest readings follow. First, under the standard 100 ms ITL tier, chunked
+prefill passes the long-prompt workloads without moving a byte. Disaggregation only
+earns its parts when the ITL objective is strict enough that a bounded chunk stall
+still breaks it. Second, the short-prompt loss isn't about the idea. It comes from a
+1:1 pool ratio that doesn't match the mix. Pool sizing is a capacity decision, not a
+setting you pick once.
+
+Published analysis points the same way. Hadidi's
+[Should You Split Decode?](https://arxiv.org/abs/2611.08299) (November 2026) models
+P/D and a finer attention/FFN split across model families, accelerators, and fabrics.
+Its abstract reports that prefill provisioning, decode memory bandwidth, links, and
+pool granularity matter more than the split itself. NVIDIA's Dynamo guide says the
+same in operational terms: disaggregation "is not automatically better", and for
+small models, short prompts, low concurrency, or clusters without a fast KV-transfer
+fabric, an aggregated deployment "is simpler and often faster"
+([Dynamo disaggregated serving](https://docs.nvidia.com/dynamo/kubernetes/disaggregated-serving/overview)).
+The vLLM docs add one more caution: disaggregated prefill does not improve
+throughput. It lets you tune TTFT and tail ITL separately
+([vLLM disaggregated prefilling](https://docs.vllm.ai/en/latest/features/disagg_prefill/)).
+
+Where it lives, as of November 2026:
+
+- **vLLM** supports disaggregated prefill through KV connectors such as NIXL,
+  LMCache, and Mooncake. Its docs still label the feature experimental and subject
+  to change ([docs](https://docs.vllm.ai/en/latest/features/disagg_prefill/)).
+- **SGLang** documents PD disaggregation with no experimental label, and supports
+  Mooncake and NIXL as transfer engines. Its stated motivation is the one above: prefill batches
+  interrupting decode batches
+  ([docs](https://docs.sglang.io/advanced_features/pd_disaggregation.html)).
+- **NVIDIA Dynamo** runs separate prefill and decode worker pools, moves the KV cache
+  with its NIXL transfer layer, and ships disaggregated examples for vLLM, SGLang,
+  and TensorRT-LLM backends
+  ([docs](https://docs.nvidia.com/dynamo/kubernetes/disaggregated-serving/overview)).
+- **llm-d** is a Kubernetes-native serving stack with P/D disaggregation and a router
+  that scores endpoints on KV-cache locality and load. Its default saturation filter
+  drops endpoints with a waiting queue of 5 or more, or KV-cache utilization of 0.8
+  or more. It supports vLLM, SGLang, and TensorRT-LLM model servers
+  ([llm-d architecture](https://llm-d.ai/docs/architecture),
+  [router architecture](https://github.com/llm-d/llm-d-router/blob/main/docs/architecture.md)).
+
+These projects move fast. Check the current docs before you rely on a flag, a
+default, or a support claim.
+
+## 22.15 The capstone evidence contract
 
 `hands_on/plan_fleet.py` declares two required workload classes and eight control
 claims separately from all model, inventory, benchmark, and canary inputs. It adds
@@ -325,7 +415,7 @@ This is still a teaching release gate. In production, sign input snapshots and o
 evidence, test evaluator failures, require freshness, bind reports to immutable artifact
 and configuration revisions, and execute rollback against real traffic infrastructure.
 
-## 22.15 Senior review questions
+## 22.16 Senior review questions
 
 Before approving an inference design, ask:
 
@@ -340,7 +430,9 @@ Before approving an inference design, ask:
 9. Which replicas are desired, warming, and truly ready?
 10. What independent observation automatically rolls a canary back?
 11. Which burst and failure scenario sets capacity?
-12. Which conclusions came from measurements, and which remain assumptions?
+12. Does a bounded chunk stall already meet the ITL objective, or does the KV copy
+    have to pay for itself?
+13. Which conclusions came from measurements, and which remain assumptions?
 
 If the answer is only a framework name, GPU count, or average benchmark, the platform
 decision hasn't yet been made.

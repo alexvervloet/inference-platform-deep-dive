@@ -39,7 +39,8 @@ By the end, you'll be able to:
 - autoscale from token work without counting warming replicas as ready;
 - promote only a warmed canary that meets independent quality and SLO requirements;
 - size capacity from workload mix, bursts, headroom, and supplied benchmark/price data;
-  and
+- decide when prefill/decode disaggregation pays for its KV copy, and when chunked
+  prefill on one worker is enough; and
 - produce deterministic JSON that names the reason behind every fleet decision.
 
 ## What the simulations do and don't prove
@@ -90,6 +91,7 @@ the matching task in [EXERCISES.md](EXERCISES.md).
 | 10 | Autoscaling | What desired replica target follows token demand? |
 | 11 | Rollouts | Promote, hold, or roll back? |
 | 12 | Capacity and cost | How many replicas are required, and what binds? |
+| 13 | Prefill/decode disaggregation | Colocate, chunk, or split the pools? |
 
 ### 1. Weight and KV-cache memory
 
@@ -225,6 +227,20 @@ one with the largest unrounded demand. You supply the hourly price rather than f
 embedded, because provider pricing and discounts change. And cost pressure never reduces
 the safe fleet size on its own.
 
+### 13. Prefill/decode disaggregation
+
+```bash
+python examples/13_disaggregation.py
+```
+
+Three serving modes run the same workloads on the same two simulated GPUs. Colocated
+prefill stalls running decodes. Chunked prefill bounds that stall and pays in TTFT.
+Disaggregation keeps ITL flat and ships each prompt's KV cache over a link, 512 MiB
+for a 4,096-token prompt on the lesson 1 model. It wins only the long-prompt workload
+under a strict ITL objective with a fast link. A slow link turns the copy into TTFT,
+and a short-prompt workload starves the half-sized decode pool. Every number is
+simulated. Measure your own stack before you split it.
+
 ## Capstone: release an inference fleet plan
 
 ```bash
@@ -270,6 +286,7 @@ python check_setup.py
 | Autoscaling signals | custom metrics for queued/running work and token rates |
 | Rollout evidence | comparable shadow/canary slices and independent release policy |
 | Capacity and price | workload forecast, failure headroom, measured replica profile, current quote |
+| Prefill/decode split | per-phase timestamps, KV transfer bytes and time, per-pool queue depth and KV use |
 
 ## Primary references
 
@@ -277,6 +294,8 @@ python check_setup.py
 - Yu et al., [Orca: A Distributed Serving System for Transformer-Based Generative Models](https://www.usenix.org/conference/osdi22/presentation/yu)
 - Leviathan et al., [Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192)
 - vLLM, [Automatic Prefix Caching](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/), [Quantization](https://docs.vllm.ai/en/latest/features/quantization/), [Parallelism and Scaling](https://docs.vllm.ai/en/latest/serving/parallelism_scaling/), and [Production Metrics](https://docs.vllm.ai/en/latest/usage/metrics/)
+- vLLM, [Disaggregated Prefilling](https://docs.vllm.ai/en/latest/features/disagg_prefill/) and [Optimization and Tuning](https://docs.vllm.ai/en/latest/configuration/optimization/); SGLang, [PD Disaggregation](https://docs.sglang.io/advanced_features/pd_disaggregation.html); NVIDIA Dynamo, [Disaggregated Serving](https://docs.nvidia.com/dynamo/kubernetes/disaggregated-serving/overview); llm-d, [Architecture](https://llm-d.ai/docs/architecture)
+- Hadidi, [Should You Split Decode? Disaggregation Across Future Models and Accelerators](https://arxiv.org/abs/2611.08299)
 - Kubernetes, [Horizontal Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/), [Node Autoscaling](https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/), and [Workload Management](https://kubernetes.io/docs/concepts/workloads/management/)
 
 These references describe real mechanisms and APIs. This repository uses small, inspectable
@@ -287,7 +306,7 @@ an accelerator, or a cloud.
 
 ```text
 inference_platform/  pure decision modules
-examples/            one isolated runnable lesson per concept
+examples/            one isolated runnable lesson per concept (01 to 13)
 hands_on/            integrated fleet-planning capstone
 tests/               unit, negative-path, and anti-vacuity evidence
 TEXTBOOK.md          Chapter 22 lecture
