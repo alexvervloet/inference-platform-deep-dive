@@ -65,14 +65,7 @@ def assess_memory(model: ModelMemory, deployment: DeploymentMemory) -> MemoryAss
     _validate(model, deployment)
     weight_bytes = model.parameters * model.weight_bits / 8
     weight_gib = weight_bytes / deployment.tensor_parallel_size / GIB
-    kv_bytes_per_token = (
-        2
-        * model.layers
-        * model.kv_heads
-        * model.head_dim
-        * model.kv_element_bytes
-    )
-    kv_gib_per_request = kv_bytes_per_token / deployment.kv_shards / GIB
+    kv_gib_per_request = kv_bytes_per_token(model) / deployment.kv_shards / GIB
     kv_gib_per_request *= deployment.max_live_tokens_per_request
     usable_gib = deployment.gpu_memory_gib * deployment.usable_fraction
     fixed_gib = weight_gib + deployment.runtime_overhead_gib
@@ -95,6 +88,23 @@ def assess_memory(model: ModelMemory, deployment: DeploymentMemory) -> MemoryAss
         usable_gib,
         max_concurrency,
         reason,
+    )
+
+
+def kv_bytes_per_token(model: ModelMemory) -> int:
+    """Return unsharded KV-cache bytes for one live token.
+
+    The factor two holds one key and one value vector per KV head in every layer.
+    Lesson 1 reserves these bytes in memory. Lesson 13 ships the same bytes over an
+    interconnect when prefill and decode run on different workers.
+    """
+
+    return (
+        2
+        * model.layers
+        * model.kv_heads
+        * model.head_dim
+        * model.kv_element_bytes
     )
 
 
