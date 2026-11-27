@@ -19,6 +19,7 @@ MODULES = (
     "autoscaling",
     "batching",
     "capacity",
+    "disaggregation",
     "memory",
     "metrics",
     "parallelism",
